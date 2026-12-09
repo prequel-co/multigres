@@ -15,6 +15,11 @@
 package client
 
 import (
+	"bufio"
+	"bytes"
+	"crypto/md5"
+	"encoding/binary"
+	"encoding/hex"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -45,19 +50,63 @@ func TestHandleAuthenticationRequest_RejectsCleartextPassword(t *testing.T) {
 	assert.Contains(t, err.Error(), "security")
 }
 
-func TestHandleAuthenticationRequest_RejectsMD5Password(t *testing.T) {
-	w := NewMessageWriter()
-	w.WriteInt32(protocol.AuthMD5Password)
-	// MD5 auth includes a 4-byte salt, but we reject before reading it
-	w.WriteBytes([]byte{0x01, 0x02, 0x03, 0x04})
+func TestHandleAuthenticationRequest_MD5Password(t *testing.T) {
+	salt := []byte{0x01, 0x02, 0x03, 0x04}
 
-	conn := &Conn{}
-	err := conn.handleAuthenticationRequest(w.Bytes())
+	t.Run("sends valid MD5 password message", func(t *testing.T) {
+		w := NewMessageWriter()
+		w.WriteInt32(protocol.AuthMD5Password)
+		w.WriteBytes(salt)
 
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "MD5 password authentication")
-	assert.Contains(t, err.Error(), "not supported")
-	assert.Contains(t, err.Error(), "security")
+		var out bytes.Buffer
+		conn := &Conn{
+			config: &Config{
+				User:     "postgres",
+				Password: "secret",
+			},
+			bufferedWriter: bufio.NewWriter(&out),
+		}
+
+		err := conn.handleAuthenticationRequest(w.Bytes())
+		require.NoError(t, err)
+
+		inner := md5.Sum([]byte("secretpostgres"))
+		outer := md5.Sum(append([]byte(hex.EncodeToString(inner[:])), salt...))
+		expected := "md5" + hex.EncodeToString(outer[:])
+
+		pkt := out.Bytes()
+		require.GreaterOrEqual(t, len(pkt), 5)
+		assert.Equal(t, byte(protocol.MsgPasswordMsg), pkt[0])
+		msgLen := binary.BigEndian.Uint32(pkt[1:5])
+		assert.Equal(t, uint32(4+len(expected)+1), msgLen)
+		assert.Equal(t, append([]byte(expected), 0), pkt[5:])
+	})
+
+	t.Run("rejects missing password", func(t *testing.T) {
+		w := NewMessageWriter()
+		w.WriteInt32(protocol.AuthMD5Password)
+		w.WriteBytes(salt)
+
+		conn := &Conn{
+			config: &Config{User: "postgres"},
+		}
+		err := conn.handleAuthenticationRequest(w.Bytes())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no password was provided")
+	})
+
+	t.Run("rejects truncated salt", func(t *testing.T) {
+		w := NewMessageWriter()
+		w.WriteInt32(protocol.AuthMD5Password)
+		w.WriteBytes([]byte{0x01, 0x02})
+
+		conn := &Conn{
+			config: &Config{User: "postgres", Password: "secret"},
+		}
+		err := conn.handleAuthenticationRequest(w.Bytes())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "MD5 salt")
+	})
 }
 
 func TestHandleAuthenticationRequest_RejectsUnsupportedMethod(t *testing.T) {

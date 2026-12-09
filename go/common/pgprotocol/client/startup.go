@@ -17,7 +17,9 @@ package client
 import (
 	"bufio"
 	"context"
+	"crypto/md5"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -238,7 +240,7 @@ func (c *Conn) handleAuthenticationRequest(body []byte) error {
 		return errors.New("server requested cleartext password authentication, which is not supported for security reasons")
 
 	case protocol.AuthMD5Password:
-		return errors.New("server requested MD5 password authentication, which is not supported for security reasons")
+		return c.handleMD5Password(&reader)
 
 	case protocol.AuthSASL:
 		// Read available SASL mechanisms.
@@ -273,6 +275,41 @@ func (c *Conn) handleAuthenticationRequest(body []byte) error {
 	default:
 		return fmt.Errorf("unsupported authentication method: %d", authType)
 	}
+}
+
+// handleMD5Password responds to an AuthenticationMD5Password challenge using
+// PostgreSQL's standard MD5 authentication formula:
+//
+//	"md5" + hex(md5(hex(md5(password + user)) + salt))
+//
+// Called only during single-threaded connection setup, so it does not acquire
+// bufMu (no other writer can race on this connection yet).
+func (c *Conn) handleMD5Password(reader *MessageReader) error {
+	salt, err := reader.ReadBytes(4)
+	if err != nil {
+		return fmt.Errorf("failed to read MD5 salt: %w", err)
+	}
+	if c.config == nil || c.config.Password == "" {
+		return errors.New("server requested MD5 password authentication, but no password was provided")
+	}
+
+	inner := md5.Sum([]byte(c.config.Password + c.config.User))
+	innerHex := hex.EncodeToString(inner[:])
+
+	outerInput := make([]byte, 0, len(innerHex)+len(salt))
+	outerInput = append(outerInput, innerHex...)
+	outerInput = append(outerInput, salt...)
+	outer := md5.Sum(outerInput)
+
+	response := "md5" + hex.EncodeToString(outer[:])
+
+	bodyLen := len(response) + 1
+	buf, pos := c.startPacket(protocol.MsgPasswordMsg, bodyLen)
+	pos = writeStringAt(buf, pos, response)
+	if err := c.writePacket(buf, pos); err != nil {
+		return err
+	}
+	return c.flush()
 }
 
 // handleBackendKeyData handles a BackendKeyData message.
